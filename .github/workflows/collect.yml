@@ -1,0 +1,137 @@
+# SOC 2 evidence collection pipeline
+# Runs daily at 01:00 UTC and on every push to main.
+# Evidence stored in S3 at: s3://bucket/evidence/YYYY-MM-DD/
+# Weekly HTML reports stored at: s3://bucket/reports/
+
+name: Collect Evidence
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      generate_report:
+        description: "Generate HTML report after collection"
+        required: false
+        default: "true"
+
+env:
+  AWS_REGION: us-east-1
+  EVIDENCE_BUCKET: ${{ secrets.EVIDENCE_BUCKET }}
+
+jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest pytest-cov
+
+      - name: Run tests
+        run: pytest tests/ -v --cov=collectors --cov-report=term-missing
+
+  collect:
+    name: Collect Evidence
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run collectors
+        run: |
+          python -m collectors.run \
+            --output evidence/ \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Upload evidence to S3
+        run: |
+          DATE=$(date +%Y-%m-%d)
+          aws s3 cp evidence/ \
+            s3://${{ env.EVIDENCE_BUCKET }}/evidence/${DATE}/ \
+            --recursive
+
+      - name: Upload evidence as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soc2-evidence-${{ github.run_id }}
+          path: evidence/
+          retention-days: 90
+
+  report:
+    name: Generate Report
+    runs-on: ubuntu-latest
+    needs: collect
+    if: github.event.inputs.generate_report == 'true' || github.event_name == 'schedule'
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download evidence artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: soc2-evidence-${{ github.run_id }}
+          path: evidence/
+
+      - name: Generate HTML report
+        run: |
+          python -m reports.generator \
+            --evidence evidence/ \
+            --output report.html
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload report to S3
+        run: |
+          DATE=$(date +%Y-%m-%d)
+          aws s3 cp report.html \
+            s3://${{ env.EVIDENCE_BUCKET }}/reports/report-${DATE}.html
+
+      - name: Upload report as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soc2-report-${{ github.run_id }}
+          path: report.html
+          retention-days: 365
